@@ -19,10 +19,18 @@ const randomToken = () => {
   const bytes = crypto.getRandomValues(new Uint8Array(24))
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
+// 訂單編號：台灣日期＋6 碼（約 8.8 億種組合），排除易混淆的 0/O、1/I/L。
 const orderNumber = () => {
-  const now = new Date(), date = now.toISOString().slice(2, 10).replaceAll('-', '')
-  const suffix = Array.from(crypto.getRandomValues(new Uint8Array(3)), (b) => (b % 36).toString(36)).join('').toUpperCase()
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+  const date = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(2, 10).replaceAll('-', '')
+  const suffix = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => alphabet[b % alphabet.length]).join('')
   return `M${date}-${suffix}`
+}
+const MAX_LINE_QTY = 999
+// 商品無法成立時整筆退回並列出原因，不可默默略過。
+class ItemsRejected extends Error {
+  items: any[]
+  constructor(items: any[]) { super('ITEMS_UNAVAILABLE'); this.items = items }
 }
 
 Deno.serve(async (req) => {
@@ -56,14 +64,22 @@ Deno.serve(async (req) => {
       }))
       return { products, settings: state.settings || {}, template: (state.templates || []).find((t: any) => t.id === state.activeTemplateId) || null }
     }
-    const calculate = async (rawItems: any[]) => {
+    // previousItems：修改既有訂單時，原本已訂到的缺貨商品可保留或減量，但不可增加。
+    const calculate = async (rawItems: any[], previousItems: any[] = []) => {
       const catalog = await publicCatalog(), map = new Map(catalog.products.map((p: any) => [p.id, p]))
-      const items: any[] = []
+      const previous = new Map((previousItems || []).map((x: any) => [String(x.id), x]))
+      const items: any[] = [], rejected: any[] = []
       for (const line of Array.isArray(rawItems) ? rawItems : []) {
-        const product: any = map.get(String(line.id)), qty = Math.floor(Number(line.qty))
-        if (!product || product.outOfStock || !Number.isFinite(qty) || qty <= 0 || qty > 999) continue
+        const id = String(line?.id), product: any = map.get(id), before: any = previous.get(id), qty = Math.floor(Number(line?.qty))
+        if (qty <= 0) continue
+        const known = product || before
+        const reject = (reason: string) => rejected.push({ id, name: known?.name || '', variant: known?.variant || '', reason })
+        if (!product) { reject('REMOVED'); continue }
+        if (!Number.isFinite(qty) || qty > MAX_LINE_QTY) { reject('QTY_LIMIT'); continue }
+        if (product.outOfStock && qty > Number(before?.qty || 0)) { reject('OUT_OF_STOCK'); continue }
         items.push({ id: product.id, cat: product.cat, name: product.name, variant: product.variant, price: product.price, qty, line_total: round2(product.price * qty) })
       }
+      if (rejected.length) throw new ItemsRejected(rejected)
       if (!items.length) throw new Error('EMPTY_ORDER')
       const totalQty = items.reduce((n, x) => n + x.qty, 0), subtotal = round2(items.reduce((n, x) => n + x.line_total, 0))
       // 團購預設不計運費與稅額；管理員日後可由設定個別開啟。
@@ -72,6 +88,19 @@ Deno.serve(async (req) => {
       const tax = catalog.settings.enableBuyerTax === true ? round2((subtotal + shipping) * Number(catalog.settings.taxRate || 0) / 100) : 0
       return { items, totalQty, subtotal, shipping, tax, total: round2(subtotal + shipping + tax) }
     }
+
+    const orderStatuses = async () => {
+      const { data } = await db.from('mask_app_state').select('statuses:data->settings->systemOptions->orderStatuses').eq('id', 'main').maybeSingle()
+      const rows = (data as any)?.statuses
+      return new Map<string, any>((Array.isArray(rows) ? rows : []).map((x: any) => [String(x.code), x]))
+    }
+    const statusLocked = (status: string, statuses: Map<string, any>) =>
+      ['aggregated', 'completed', 'cancelled'].includes(status) || statuses.get(status)?.final === true
+    const orderView = (o: any, statuses: Map<string, any>) => ({
+      order_no: o.order_no, customer: o.customer, items: o.items, total_qty: o.total_qty, subtotal: o.subtotal,
+      shipping: o.shipping, tax: o.tax, total: o.total, status: o.status, created_at: o.created_at,
+      status_name: String(statuses.get(o.status)?.name || ''), locked: statusLocked(o.status, statuses),
+    })
 
     if (action === 'active_campaign') {
       const { data: campaigns, error } = await db.from('mask_order_campaigns').select('*').eq('active', true).order('created_at', { ascending: false }).limit(20)
@@ -106,14 +135,20 @@ Deno.serve(async (req) => {
       if (!name || !phone) return reply({ error: 'CUSTOMER_REQUIRED' }, 400)
       // 精簡團購不要求取貨方式；只有買家真的傳入值時才驗證活動選項。
       if (fulfillment && options.length && !options.includes(fulfillment)) return reply({ error: 'INVALID_FULFILLMENT' }, 400)
-      const totals = await calculate(input.items), editToken = randomToken(), orderNo = orderNumber()
-      const { error } = await db.from('mask_buyer_orders').insert({
-        campaign_id: campaign.id, order_no: orderNo, edit_token_hash: await sha256(editToken),
-        customer: { name: name.slice(0,80), phone: phone.slice(0,40), line_name: String(customer.line_name || '').trim().slice(0,80), fulfillment, address: String(customer.address || '').trim().slice(0,300), note: String(customer.note || '').trim().slice(0,1000), consent: true },
-        items: totals.items, total_qty: totals.totalQty, subtotal: totals.subtotal, shipping: totals.shipping,
-        tax: totals.tax, total: totals.total,
-      })
-      if (error) throw error
+      const totals = await calculate(input.items), editToken = randomToken(), editTokenHash = await sha256(editToken)
+      let orderNo = ''
+      for (let attempt = 0; ; attempt++) {
+        orderNo = orderNumber()
+        const { error } = await db.from('mask_buyer_orders').insert({
+          campaign_id: campaign.id, order_no: orderNo, edit_token_hash: editTokenHash,
+          customer: { name: name.slice(0,80), phone: phone.slice(0,40), line_name: String(customer.line_name || '').trim().slice(0,80), fulfillment, address: String(customer.address || '').trim().slice(0,300), note: String(customer.note || '').trim().slice(0,1000), consent: true },
+          items: totals.items, total_qty: totals.totalQty, subtotal: totals.subtotal, shipping: totals.shipping,
+          tax: totals.tax, total: totals.total,
+        })
+        if (!error) break
+        // 23505：訂單編號重複，換一組再試。
+        if (error.code !== '23505' || attempt >= 4) throw error
+      }
       try {
         await db.from('mask_notifications').insert({
           event_key: `buyer-order-${orderNo}`, level: 'info', title: '收到新的買家訂單',
@@ -124,17 +159,18 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'lookup_buyer') {
-      const name = String(input.name || '').trim(), phone = String(input.phone || '').replace(/\D/g, '')
+      const name = String(input.name || '').trim().slice(0, 80), phone = String(input.phone || '').replace(/\D/g, '')
       if (!name || !phone) return reply({ error: 'BUYER_LOOKUP_REQUIRED' }, 400)
       const { data: rows, error } = await db.from('mask_buyer_orders')
         .select('order_no,customer,items,total_qty,subtotal,shipping,tax,total,status,created_at,mask_order_campaigns(name,slug,allow_edit,active,opens_at,closes_at)')
-        .order('created_at', { ascending: false }).limit(500)
+        .eq('customer->>name', name).order('created_at', { ascending: false }).limit(1000)
       if (error) throw error
+      const statuses = await orderStatuses()
       const orders = (rows || []).filter((o: any) =>
-        String(o.customer?.name || '').trim() === name && String(o.customer?.phone || '').replace(/\D/g, '') === phone
+        String(o.customer?.phone || '').replace(/\D/g, '') === phone
       ).slice(0, 50).map((o: any) => {
         const c = o.mask_order_campaigns
-        return { order: { order_no:o.order_no,customer:o.customer,items:o.items,total_qty:o.total_qty,subtotal:o.subtotal,shipping:o.shipping,tax:o.tax,total:o.total,status:o.status,created_at:o.created_at },campaign:{ name:c.name,slug:c.slug,allow_edit:c.allow_edit,active:campaignOpen(c) } }
+        return { order: orderView(o, statuses), campaign:{ name:c.name,slug:c.slug,allow_edit:c.allow_edit,active:campaignOpen(c) } }
       })
       return reply({ orders })
     }
@@ -147,9 +183,9 @@ Deno.serve(async (req) => {
       const tokenOk = !!editToken && !!order && order.edit_token_hash === await sha256(editToken)
       const phoneOk = !!lookupPhone && !!order && String(order.customer?.phone || '').replace(/\D/g, '') === lookupPhone
       if (!order || (!tokenOk && !phoneOk)) return reply({ error: 'INVALID_ORDER_ACCESS' }, 404)
-      const campaign = order.mask_order_campaigns
-      if (action === 'fetch' || action === 'lookup') return reply({ order: { order_no: order.order_no,customer: order.customer,items: order.items,total_qty: order.total_qty,subtotal: order.subtotal,shipping: order.shipping,tax: order.tax,total: order.total,status: order.status,created_at: order.created_at }, campaign: { name: campaign.name,slug: campaign.slug,allow_edit: campaign.allow_edit,active: campaignOpen(campaign) } })
-      if (!campaign.allow_edit || !campaignOpen(campaign) || ['aggregated','completed','cancelled'].includes(order.status)) return reply({ error: 'ORDER_LOCKED' }, 400)
+      const campaign = order.mask_order_campaigns, statuses = await orderStatuses()
+      if (action === 'fetch' || action === 'lookup') return reply({ order: orderView(order, statuses), campaign: { name: campaign.name,slug: campaign.slug,allow_edit: campaign.allow_edit,active: campaignOpen(campaign) } })
+      if (!campaign.allow_edit || !campaignOpen(campaign) || statusLocked(order.status, statuses)) return reply({ error: 'ORDER_LOCKED' }, 400)
       if (action === 'cancel') {
         const cancelledAt = new Date().toISOString()
         const { error } = await db.from('mask_buyer_orders').update({ status: 'cancelled', buyer_updated_at: cancelledAt, updated_at: cancelledAt }).eq('id', order.id)
@@ -167,7 +203,7 @@ Deno.serve(async (req) => {
       const fulfillment = String(rawCustomer.fulfillment || '').trim(), options = Array.isArray(campaign.fulfillment_options) ? campaign.fulfillment_options : []
       if (!name || !phone) return reply({ error: 'CUSTOMER_REQUIRED' }, 400)
       if (fulfillment && options.length && !options.includes(fulfillment)) return reply({ error: 'INVALID_FULFILLMENT' }, 400)
-      const totals = await calculate(input.items), customer = {
+      const totals = await calculate(input.items, order.items), customer = {
         name: name.slice(0, 80), phone: phone.slice(0, 40), line_name: String(rawCustomer.line_name || '').trim().slice(0, 80),
         fulfillment, address: String(rawCustomer.address || '').trim().slice(0, 300), note: String(rawCustomer.note || '').trim().slice(0, 1000), consent: true,
       }
@@ -177,6 +213,7 @@ Deno.serve(async (req) => {
     }
     return reply({ error: 'UNKNOWN_ACTION' }, 400)
   } catch (error) {
+    if (error instanceof ItemsRejected) return reply({ error: error.message, items: error.items }, 409)
     console.error(error)
     return reply({ error: error?.message || 'INTERNAL_ERROR' }, 500)
   }
