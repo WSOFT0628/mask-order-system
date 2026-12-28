@@ -3361,7 +3361,7 @@ const setSyncStatusV363=setSyncStatus;setSyncStatus=function(text,status=''){set
 showDashboardSyncing();if(cloudReady)scheduleDashboardHydration();
 </script><script>
 /* v3.6.5：雲端設定更新後，同步刷新自訂訂單狀態。 */
-APP_VERSION='3.6.7';document.title='口罩訂購助手 v3.6.7';if(versionLabel)versionLabel.textContent='v3.6.7';$('#menuAbout').textContent='ⓘ　關於口罩訂購助手 v3.6.7';$('#aboutModal h2').textContent='口罩訂購助手 v3.6.7';
+APP_VERSION='3.6.8';document.title='口罩訂購助手 v3.6.8';if(versionLabel)versionLabel.textContent='v3.6.8';$('#menuAbout').textContent='ⓘ　關於口罩訂購助手 v3.6.8';$('#aboutModal h2').textContent='口罩訂購助手 v3.6.8';
 const applyCloudStateV365=applyCloudState;
 applyCloudState=function(data){
  let before=JSON.stringify(buyerStatusNames);applyCloudStateV365(data);
@@ -3387,5 +3387,13 @@ const goV367=go;go=function(id){if(id==='settings'&&cloudReady&&!canOpenSettings
 const applyPermissionUIV367=applyPermissionUI;
 applyPermissionUI=function(){applyPermissionUIV367();$$('[data-go="settings"]').forEach(x=>x.classList.toggle('hidden',!canOpenSettings()));$('#menuSettings')?.classList.add('hidden');showSettingsTab(activeSettingsTab)};
 applyPermissionUI();
+</script>
+<script>
+/* v3.6.8：代訂紀錄的刪除按鈕依「刪除訂單紀錄」權限顯示。 */
+const renderOrdersV368=renderOrders;
+renderOrders=function(){renderOrdersV368();if(!hasPermission('record_delete'))$$('#orders [data-del]').forEach(b=>b.remove())};
+const applyPermissionUIV368=applyPermissionUI;
+applyPermissionUI=function(){applyPermissionUIV368();renderOrders()};
+renderOrders();
 </script>
 </body></html>
