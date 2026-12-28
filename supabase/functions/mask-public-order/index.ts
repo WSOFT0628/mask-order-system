@@ -68,7 +68,12 @@ Deno.serve(async (req) => {
         enableBuyerShipping: s.enableBuyerShipping === true, enableBuyerTax: s.enableBuyerTax === true,
         freeShippingQty: Number(s.freeShippingQty || 0), shippingFee: Number(s.shippingFee || 0), taxRate: Number(s.taxRate || 0),
       }
-      return { products, settings }
+      // 管理端設定的快捷按鈕（名稱、分類、關鍵字、顏色）同步給買家頁。
+      const shortcuts = (Array.isArray(state.shortcuts) ? state.shortcuts : []).map((x: any, index: number) => ({
+        id: String(x.id || `shortcut-${index}`), label: String(x.label || ''), cat: String(x.cat || '全部'),
+        keywords: String(x.keywords || ''), color: /^#[0-9a-f]{6}$/i.test(String(x.color || '')) ? String(x.color) : '#0f766e',
+      })).filter((x: any) => x.label)
+      return { products, shortcuts, settings }
     }
     // previousItems：修改既有訂單時，原本已訂到的缺貨商品可保留或減量，但不可增加。
     const calculate = async (rawItems: any[], previousItems: any[] = []) => {
