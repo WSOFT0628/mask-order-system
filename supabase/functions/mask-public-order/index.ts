@@ -62,7 +62,13 @@ Deno.serve(async (req) => {
         id: String(p.id), cat: String(p.cat || ''), name: String(p.name || ''), variant: String(p.variant || ''),
         price: Number(p.price || 0), outOfStock: !!p.outOfStock, displayColor: String(p.displayColor || ''),
       }))
-      return { products, settings: state.settings || {}, template: (state.templates || []).find((t: any) => t.id === state.activeTemplateId) || null }
+      const s = state.settings || {}
+      // 只公開買家頁計價需要的設定；價目表檔案與其他後台設定不外傳。
+      const settings = {
+        enableBuyerShipping: s.enableBuyerShipping === true, enableBuyerTax: s.enableBuyerTax === true,
+        freeShippingQty: Number(s.freeShippingQty || 0), shippingFee: Number(s.shippingFee || 0), taxRate: Number(s.taxRate || 0),
+      }
+      return { products, settings }
     }
     // previousItems：修改既有訂單時，原本已訂到的缺貨商品可保留或減量，但不可增加。
     const calculate = async (rawItems: any[], previousItems: any[] = []) => {
@@ -101,6 +107,29 @@ Deno.serve(async (req) => {
       shipping: o.shipping, tax: o.tax, total: o.total, status: o.status, created_at: o.created_at,
       status_name: String(statuses.get(o.status)?.name || ''), locked: statusLocked(o.status, statuses),
     })
+
+    // 查詢失敗次數限制：同一來源 15 分鐘 10 次；同一姓名、電話或訂單編號 15 次。
+    // 先登記再計數，避免同時大量送出繞過；查詢成功時會撤銷登記，不影響正常買家。
+    const guardLookup = async (targets: string[]) => {
+      const source = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || ''
+      const keys = targets.map((t) => ({ text: `lookup-target:${t}`, limit: 15 }))
+      if (source) keys.push({ text: `lookup-source:${source}`, limit: 10 })
+      const rules = await Promise.all(keys.map(async (k) => ({ hash: await sha256(k.text), limit: k.limit })))
+      const { data: rows, error } = await db.from('mask_public_order_attempts').insert(rules.map((r) => ({ source_hash: r.hash }))).select('id')
+      if (error) throw error
+      const release = async () => { await db.from('mask_public_order_attempts').delete().in('id', (rows || []).map((r: any) => r.id)) }
+      const since = new Date(Date.now() - 15 * 60 * 1000).toISOString()
+      const counts = await Promise.all(rules.map(async (r) => {
+        const { count, error } = await db.from('mask_public_order_attempts').select('*', { count: 'exact', head: true }).eq('source_hash', r.hash).gte('attempted_at', since)
+        if (error) throw error
+        return (count || 0) > r.limit
+      }))
+      // 順手清除兩天前的紀錄，避免資料表持續變大。
+      if (Math.random() < 0.02) await db.from('mask_public_order_attempts').delete().lt('attempted_at', new Date(Date.now() - 2 * 86400000).toISOString())
+      const blocked = counts.some(Boolean)
+      if (blocked) await release()
+      return { blocked, release }
+    }
 
     if (action === 'active_campaign') {
       const { data: campaigns, error } = await db.from('mask_order_campaigns').select('*').eq('active', true).order('created_at', { ascending: false }).limit(20)
@@ -161,6 +190,8 @@ Deno.serve(async (req) => {
     if (action === 'lookup_buyer') {
       const name = String(input.name || '').trim().slice(0, 80), phone = String(input.phone || '').replace(/\D/g, '')
       if (!name || !phone) return reply({ error: 'BUYER_LOOKUP_REQUIRED' }, 400)
+      const guard = await guardLookup([`name:${name}`, `phone:${phone}`])
+      if (guard.blocked) return reply({ error: 'RATE_LIMITED' }, 429)
       const { data: rows, error } = await db.from('mask_buyer_orders')
         .select('order_no,customer,items,total_qty,subtotal,shipping,tax,total,status,created_at,mask_order_campaigns(name,slug,allow_edit,active,opens_at,closes_at)')
         .eq('customer->>name', name).order('created_at', { ascending: false }).limit(1000)
@@ -172,6 +203,7 @@ Deno.serve(async (req) => {
         const c = o.mask_order_campaigns
         return { order: orderView(o, statuses), campaign:{ name:c.name,slug:c.slug,allow_edit:c.allow_edit,active:campaignOpen(c) } }
       })
+      if (orders.length) await guard.release()
       return reply({ orders })
     }
 
@@ -179,10 +211,14 @@ Deno.serve(async (req) => {
       const orderNo = String(input.order_no || '').trim().toUpperCase(), editToken = String(input.edit_token || '')
       const lookupPhone = String(input.lookup_phone || '').replace(/\D/g, '')
       if (!orderNo || (!editToken && !lookupPhone)) return reply({ error: 'INVALID_ORDER_ACCESS' }, 400)
+      // 持有專屬修改連結者不受限；以電話查詢者才需要防止猜測。
+      const guard = editToken ? null : await guardLookup([`order:${orderNo}`, `phone:${lookupPhone}`])
+      if (guard?.blocked) return reply({ error: 'RATE_LIMITED' }, 429)
       const { data: order } = await db.from('mask_buyer_orders').select('*,mask_order_campaigns(*)').eq('order_no', orderNo).maybeSingle()
       const tokenOk = !!editToken && !!order && order.edit_token_hash === await sha256(editToken)
-      const phoneOk = !!lookupPhone && !!order && String(order.customer?.phone || '').replace(/\D/g, '') === lookupPhone
+      const phoneOk = !editToken && !!lookupPhone && !!order && String(order.customer?.phone || '').replace(/\D/g, '') === lookupPhone
       if (!order || (!tokenOk && !phoneOk)) return reply({ error: 'INVALID_ORDER_ACCESS' }, 404)
+      await guard?.release()
       const campaign = order.mask_order_campaigns, statuses = await orderStatuses()
       if (action === 'fetch' || action === 'lookup') return reply({ order: orderView(order, statuses), campaign: { name: campaign.name,slug: campaign.slug,allow_edit: campaign.allow_edit,active: campaignOpen(campaign) } })
       if (!campaign.allow_edit || !campaignOpen(campaign) || statusLocked(order.status, statuses)) return reply({ error: 'ORDER_LOCKED' }, 400)
