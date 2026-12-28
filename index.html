@@ -108,12 +108,97 @@ async function refreshCloudSession(){if(!cloudSession?.refresh_token)return fals
 async function cloudRpc(name,body={}){if(cloudSession?.expires_at<Date.now()+60000)await refreshCloudSession();return sbRequest('/rest/v1/rpc/'+name,{body})}
 function normalizeCloudState(data){let d=data&&typeof data==='object'?data:{};d.cart=d.cart||{};d.customer=d.customer||{};d.orders=d.orders||[];d.catalog=d.catalog||defaultProducts.map(p=>({...p}));d.shortcuts=d.shortcuts||defaultShortcuts.map(x=>({...x}));d.settings=d.settings||{taxRate:5,freeShippingQty:40,shippingFee:150,expiryWarningDays:7,blockExpired:false,unlockExcel:true};d.settings.systemOptions=d.settings.systemOptions&&typeof d.settings.systemOptions==='object'?d.settings.systemOptions:{};d.settings.systemOptions.orderStatuses=Array.isArray(d.settings.systemOptions.orderStatuses)?d.settings.systemOptions.orderStatuses:[];d.settings.systemOptions.fulfillmentMethods=Array.isArray(d.settings.systemOptions.fulfillmentMethods)?d.settings.systemOptions.fulfillmentMethods:[];d.templates=d.templates||[];if(!d.templates.some(t=>t.id==='builtin-default'))d.templates.push({id:'builtin-default',name:'系統預設價目表',filename:'口罩20260702闆價-20260731.xlsx',b64:ORIGINAL_XLSX,expiry:'2026-07-31',offer:'優惠截止，售完為止',published:'2026.07.02',created:'2026-07-02T00:00:00.000Z',catalog:defaultProducts.map(p=>({...p})),builtin:true});d.activeTemplateId=d.activeTemplateId||'builtin-default';return d}
 function applyCloudState(data){cloudApplying=true;state=normalizeCloudState(data);products=state.catalog;localStorage.setItem(KEY,JSON.stringify(state));bindCustomer();renderChips();renderProducts();renderCart();renderOrders();renderSettings();cloudApplying=false}
-async function loadCloudState({silent=false}={}){if(!cloudReady)return;try{let rows=await cloudRpc('mask_load_state'),row=rows?.[0];if(!row){cloudVersion=0;cloudDirty=true;await saveCloudState();return}if(Number(row.version)>cloudVersion&&!cloudDirty){cloudVersion=Number(row.version);applyCloudState(row.data);if(!silent)showToast('已從雲端同步最新資料。')}setSyncStatus('已同步','ok');resolveSyncDiagnostics('雲端讀取')}catch(e){console.error(e);recordSyncDiagnostic('雲端讀取',e);setSyncStatus('同步失敗','error');if(!silent)showToast('雲端讀取失敗，資料仍保留在本機。',{type:'danger'})}}
-function scheduleCloudSave(){cloudDirty=true;setSyncStatus('等待同步','busy');clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(saveCloudState,900)}
-async function saveCloudState(){if(!cloudReady||!cloudDirty||cloudSaveTimer==='saving')return;cloudSaveTimer='saving';setSyncStatus('同步中','busy');try{let rows=await cloudRpc('mask_save_state',{p_data:state,p_expected_version:cloudVersion}),row=rows?.[0];cloudVersion=Number(row?.new_version||cloudVersion+1);cloudDirty=false;setSyncStatus('已同步','ok');resolveSyncDiagnostics('雲端儲存')}catch(e){console.error(e);recordSyncDiagnostic(e.message.includes('SYNC_CONFLICT')?'同步衝突':'雲端儲存',e);setSyncStatus('同步衝突','error');showToast(e.message.includes('SYNC_CONFLICT')?'其他裝置已有更新，正在重新載入雲端資料。':'雲端儲存失敗，稍後會自動重試。',{type:'warn'});cloudDirty=false;await loadCloudState()}finally{cloudSaveTimer=null}}
+/* v3.6.5：雲端同步。cloudBase 是上次與雲端一致的內容，用來判斷本機與雲端各改了什麼。 */
+const CLOUD_PENDING_KEY='mask_order_cloud_pending_v1';
+let cloudBase=null,cloudEditSeq=0,cloudSaving=false,cloudRetryCount=0,cloudEpoch=0;
+const cloudCopy=x=>x===undefined?undefined:JSON.parse(JSON.stringify(x));
+const isPlainObject=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
+// 價目表檔案很大，比對時只留長度與雜湊值。
+function compactFile(v){if(typeof v!=='string'||v.startsWith('#file:'))return v;let h=5381;for(let i=0;i<v.length;i++)h=((h*33)^v.charCodeAt(i))>>>0;return`#file:${v.length}:${h}`}
+function cloudCompact(x){return x===undefined?undefined:JSON.parse(JSON.stringify(x,(k,v)=>k==='b64'?compactFile(v):v))}
+// 資料庫會重排欄位順序，因此比對前先排序。
+function cloudSig(x){return x===undefined?'':JSON.stringify(cloudCompact(x),(k,v)=>isPlainObject(v)?Object.fromEntries(Object.keys(v).sort().map(n=>[n,v[n]])):v)}
+function mergeKey(...lists){for(let key of ['id','code'])if(lists.every(list=>list.every(x=>isPlainObject(x)&&x[key]!==undefined)&&new Set(list.map(x=>String(x[key]))).size===list.length))return key;return''}
+function mergeValue(base,local,remote,atomicItems=false){
+ let b=cloudSig(base),l=cloudSig(local),r=cloudSig(remote);
+ if(l===r||l===b)return remote;if(r===b)return local;
+ if(isPlainObject(local)&&isPlainObject(remote)){let from=isPlainObject(base)?base:{},out={};for(let k of new Set([...Object.keys(remote),...Object.keys(local)])){let v=mergeValue(from[k],local[k],remote[k]);if(v!==undefined)out[k]=v}return out}
+ if(Array.isArray(local)&&Array.isArray(remote)){let key=mergeKey(Array.isArray(base)?base:[],local,remote);if(key)return mergeList(Array.isArray(base)?base:[],local,remote,key,atomicItems)}
+ return local===undefined?remote:local;
+}
+function mergeList(base,local,remote,key,atomicItems){
+ let index=list=>new Map(list.map(x=>[String(x[key]),x])),B=index(base),L=index(local),R=index(remote),front=[],back=[],out=[],seenOld=false;
+ for(let [id,item] of L){if(R.has(id)){seenOld=true;continue}if(!B.has(id))(seenOld?back:front).push(item);else{seenOld=true;if(cloudSig(item)!==cloudSig(B.get(id)))back.push(item)}}
+ for(let [id,item] of R){if(L.has(id)){let mine=L.get(id),old=B.get(id);out.push(atomicItems?(cloudSig(mine)===cloudSig(old)?item:mine):mergeValue(old,mine,item))}else if(!B.has(id)||cloudSig(item)!==cloudSig(B.get(id)))out.push(item)}
+ return[...front,...out,...back];
+}
+function mergeCloudStates(base,local,remote){
+ let out={};
+ for(let k of new Set([...Object.keys(remote),...Object.keys(local)])){let v=mergeValue(base[k],local[k],remote[k],k==='orders');if(v!==undefined)out[k]=v}
+ // 開單中的商品與客戶必須成對，避免把甲的商品配到乙的資料。
+ let draft=x=>cloudSig({cart:x.cart||{},customer:x.customer||{}}),from=draft(local)!==draft(base)?local:remote;out.cart=from.cart||{};out.customer=from.customer||{};
+ // 切換價目表會換掉整份商品，不可與舊價目表逐項混合。
+ if(local.activeTemplateId!==base.activeTemplateId)out.catalog=local.catalog;else if(remote.activeTemplateId!==base.activeTemplateId)out.catalog=remote.catalog;
+ return out;
+}
+function cloudUser(){try{return JSON.parse(atob(cloudSession.access_token.split('.')[1].replace(/-/g,'+').replace(/_/g,'/'))).sub||''}catch{return''}}
+function writeCloudPending(){if(!cloudBase||!cloudVersion)return;try{localStorage.setItem(CLOUD_PENDING_KEY,JSON.stringify({user:cloudUser(),version:cloudVersion,base:cloudBase}))}catch(e){console.warn('無法保存待同步標記',e)}}
+function readCloudPending(){try{let p=JSON.parse(localStorage.getItem(CLOUD_PENDING_KEY)||'null');return p?.base&&p.version&&p.user&&p.user===cloudUser()?p:null}catch{return null}}
+function clearCloudPending(){localStorage.removeItem(CLOUD_PENDING_KEY)}
+function resetCloudSync(){clearTimeout(cloudSaveTimer);cloudSaveTimer=null;cloudEpoch++;cloudVersion=0;cloudBase=null;cloudDirty=false;cloudSaving=false;cloudRetryCount=0}
+function acceptCloudRow(row){applyCloudState(row.data);cloudVersion=Number(row.version);cloudBase=cloudCompact(state);cloudDirty=false;clearCloudPending()}
+function mergeCloudRow(row){
+ let remote=normalizeCloudState(cloudCopy(row.data));if(typeof normalizeStockCatalog==='function')normalizeStockCatalog(remote.catalog);
+ let merged=mergeCloudStates(cloudBase,cloudCopy(state),remote);
+ applyCloudState(merged);cloudVersion=Number(row.version);cloudBase=cloudCompact(remote);cloudDirty=true;writeCloudPending();
+}
+async function loadCloudState({silent=false}={}){
+ if(!cloudReady)return;
+ if(cloudDirty&&cloudVersion){if(!silent)await saveCloudState();return}
+ let epoch=cloudEpoch;
+ try{
+  let rows=await cloudRpc('mask_load_state'),row=rows?.[0];if(epoch!==cloudEpoch)return;
+  if(!row){cloudVersion=0;cloudDirty=true;await saveCloudState();return}
+  let pending=cloudVersion?null:readCloudPending();
+  if(pending){cloudBase=pending.base;cloudVersion=pending.version;if(Number(row.version)!==pending.version)mergeCloudRow(row);cloudDirty=true;await saveCloudState();return}
+  if(cloudDirty&&cloudVersion)return;
+  if(Number(row.version)>cloudVersion){acceptCloudRow(row);if(!silent)showToast('已從雲端同步最新資料。')}
+  setSyncStatus('已同步','ok');resolveSyncDiagnostics('雲端讀取');
+ }catch(e){if(epoch!==cloudEpoch)return;console.error(e);recordSyncDiagnostic('雲端讀取',e);setSyncStatus('同步失敗','error');if(!silent)showToast('雲端讀取失敗，資料仍保留在本機。',{type:'danger'})}
+}
+function queueCloudSave(delay){clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(()=>{cloudSaveTimer=null;saveCloudState()},delay)}
+function scheduleCloudSave(){if(!cloudDirty)writeCloudPending();cloudDirty=true;cloudEditSeq++;cloudRetryCount=0;setSyncStatus('等待同步','busy');queueCloudSave(900)}
+async function saveCloudState(){
+ if(!cloudReady||!cloudDirty||cloudSaving)return;
+ clearTimeout(cloudSaveTimer);cloudSaveTimer=null;cloudSaving=true;setSyncStatus('同步中','busy');
+ let epoch=cloudEpoch,merged=false,delay=900;
+ try{
+  for(let attempt=0;;attempt++){
+   let seq=cloudEditSeq,snapshot=cloudCopy(state);
+   try{
+    let rows=await cloudRpc('mask_save_state',{p_data:snapshot,p_expected_version:cloudVersion});if(epoch!==cloudEpoch)return;
+    cloudVersion=Number(rows?.[0]?.new_version||cloudVersion+1);cloudBase=cloudCompact(snapshot);cloudDirty=cloudEditSeq!==seq;break;
+   }catch(e){
+    if(epoch!==cloudEpoch)return;if(!String(e.message).includes('SYNC_CONFLICT')||attempt>=4)throw e;
+    recordSyncDiagnostic('同步衝突',e);
+    let row=(await cloudRpc('mask_load_state'))?.[0];if(epoch!==cloudEpoch)return;if(!row)throw e;
+    if(!cloudBase){acceptCloudRow(row);showToast('已從雲端同步最新資料。');break}
+    mergeCloudRow(row);merged=true;
+   }
+  }
+  cloudRetryCount=0;resolveSyncDiagnostics('雲端儲存');resolveSyncDiagnostics('雲端讀取');
+  if(cloudDirty)writeCloudPending();else{clearCloudPending();setSyncStatus('已同步','ok')}
+  if(merged)showToast('其他裝置也有更新，已合併雙方的修改。',{duration:5000});
+ }catch(e){
+  if(epoch!==cloudEpoch)return;console.error(e);recordSyncDiagnostic('雲端儲存',e);
+  if(e.status===403||/PERMISSION_DENIED|NOT_APPROVED|permission denied/i.test(e.message)){cloudDirty=false;clearCloudPending();setSyncStatus('沒有儲存權限','error');showToast('目前帳號沒有儲存權限，這次修改未上傳雲端。',{type:'warn',duration:6000})}
+  else{delay=Math.min(60000,5000*2**cloudRetryCount);if(!cloudRetryCount++)showToast('雲端儲存失敗，修改已保留在本機並會自動重試。',{type:'warn',duration:6000});setSyncStatus('等待重試','error')}
+ }finally{if(epoch===cloudEpoch){cloudSaving=false;if(cloudReady&&cloudDirty&&!cloudSaveTimer)queueCloudSave(delay)}}
+}
+window.addEventListener('online',()=>{if(cloudReady&&cloudDirty)saveCloudState()});
 async function initCloud(){readAuthCallback();if(!cloudSession){setSyncStatus('尚未登入');$('#cloudLogin').classList.remove('hidden');return}if(cloudSession.expires_at<Date.now()+60000&&!await refreshCloudSession()){cloudSession=null;localStorage.removeItem(CLOUD_SESSION_KEY);$('#cloudLogin').classList.remove('hidden');return}try{setSyncStatus('登入驗證中','busy');let reg=await cloudRpc('mask_register_current_user'),member=reg?.[0];cloudRole=member?.role||'';if(!member?.approved){setSyncStatus('等待管理員核准','busy');$('#cloudLogin').classList.remove('hidden');showToast('帳號尚未啟用，請聯絡管理員。',{type:'warn',duration:7000});return}cloudReady=true;$('#cloudLogin').classList.add('hidden');$('#cloudUserInfo').textContent=`已登入｜權限：${cloudRole}`;if(member?.must_change_password||window.__maskForcePasswordPending){window.__maskForcePasswordPending=true;setSyncStatus('請先修改密碼','busy');setTimeout(()=>typeof checkPasswordRequirement==='function'&&checkPasswordRequirement(),50);return}setSyncStatus('同步中','busy');await loadCloudState();if(cloudRole==='admin')await renderCloudMembers();clearInterval(cloudPollTimer);cloudPollTimer=setInterval(()=>loadCloudState({silent:true}),15000)}catch(e){console.error(e);setSyncStatus('尚未初始化','error');showToast('雲端尚未完成初始化 SQL，請先執行設定檔。',{type:'danger',duration:7000})}}
 async function renderCloudMembers(){try{let rows=await cloudRpc('mask_list_members');$('#cloudMemberList').innerHTML=rows.map(m=>`<div class="member-row"><div><b>${m.email||'未提供 Email'}</b><div class="mini">${m.approved?'已核准':'待核准'}</div></div><select data-mrole="${m.user_id}"><option value="staff" ${m.role==='staff'?'selected':''}>一般人員</option><option value="viewer" ${m.role==='viewer'?'selected':''}>檢視</option><option value="admin" ${m.role==='admin'?'selected':''}>管理員</option></select><button class="btn light" data-mappr="${m.user_id}" data-approved="${m.approved}">${m.approved?'取消核准':'核准'}</button></div>`).join('');$$('[data-mappr]').forEach(b=>b.onclick=()=>confirmToast(`確定${b.dataset.approved==='true'?'取消核准':'核准'}此帳號？`,async()=>{let role=$(`[data-mrole="${b.dataset.mappr}"]`).value;await cloudRpc('mask_update_member',{p_user_id:b.dataset.mappr,p_approved:b.dataset.approved!=='true',p_role:role});showToast('成員權限已更新。');renderCloudMembers()}))}catch(e){console.error(e)}}
-function cloudLogout(){cloudSession=null;cloudReady=false;localStorage.removeItem(CLOUD_SESSION_KEY);clearInterval(cloudPollTimer);setSyncStatus('尚未登入');$('#cloudLogin').classList.remove('hidden');showToast('已登出雲端帳號，本機資料仍保留。')}
+function cloudLogout(){resetCloudSync();cloudSession=null;cloudReady=false;localStorage.removeItem(CLOUD_SESSION_KEY);clearInterval(cloudPollTimer);setSyncStatus('尚未登入');$('#cloudLogin').classList.remove('hidden');showToast('已登出雲端帳號，本機資料仍保留。')}
 $('#sendMagicLink').onclick=sendCloudMagicLink;$('#useOffline').onclick=()=>{$('#cloudLogin').classList.add('hidden');setSyncStatus('離線使用','busy');showToast('目前使用本機資料，尚未與其他裝置同步。')};$('#cloudAccount').onclick=()=>cloudSession?go('settings'):$('#cloudLogin').classList.remove('hidden');$('#cloudLogout').onclick=cloudLogout;
 bindCustomer();renderChips();renderProducts();renderCart();renderOrders();renderSettings();initCloud();
 </script>
@@ -528,7 +613,7 @@ async function updateBuyerStatus(id,status){try{await cloudRpc('mask_admin_updat
 function downloadText(name,text,type='text/csv;charset=utf-8'){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 function csvCell(v){return`"${String(v??'').replaceAll('"','""')}"`}
 function exportBuyerCsv(){let head=['訂單編號','活動','狀態','姓名','電話','LINE','取貨方式','地址','備註','總盒數','含稅合計','建立時間'],lines=scopedBuyerOrders().map(o=>[o.order_no,o.campaign_name,buyerStatusNames[o.status],o.customer?.name,o.customer?.phone,o.customer?.line_name,o.customer?.fulfillment,o.customer?.address,o.customer?.note,o.total_qty,o.total,new Date(o.created_at).toLocaleString('zh-TW')]);downloadText(`買家訂單_${new Date().toISOString().slice(0,10)}.csv`,'\ufeff'+[head,...lines].map(r=>r.map(csvCell).join(',')).join('\n'))}
-async function exportVendorBuyerExcel(){let agg=aggregateOrders();if(!agg.length)return showToast('目前沒有已確認或已彙整的訂單。',{type:'warn'});let included=scopedBuyerOrders().filter(o=>['confirmed','aggregated'].includes(o.status)),beforeCart={...state.cart},beforeCustomer={...state.customer};try{state.cart={};agg.forEach(x=>{if(x.id)state.cart[x.id]=x.qty});state.customer={company:'買家訂單彙整',name:cloudProfile.display_name||'管理員',note:`活動：${campaignRows.find(x=>x.id===selectedCampaignId)?.name||'全部活動'}｜共 ${included.length} 筆`};await exportOriginalExcel()}finally{state.cart=beforeCart;state.customer=beforeCustomer;renderProducts();renderCart()}}
+async function exportVendorBuyerExcel(){let agg=aggregateOrders();if(!agg.length)return showToast('目前沒有已確認或已彙整的訂單。',{type:'warn'});let aggregateCodes=activeOrderStatuses().filter(x=>x.aggregate).map(x=>x.code),included=scopedBuyerOrders().filter(o=>aggregateCodes.includes(o.status)),beforeCart={...state.cart},beforeCustomer={...state.customer};try{state.cart={};agg.forEach(x=>{if(x.id)state.cart[x.id]=x.qty});state.customer={company:'買家訂單彙整',name:cloudProfile.display_name||'管理員',note:`活動：${campaignRows.find(x=>x.id===selectedCampaignId)?.name||'全部活動'}｜共 ${included.length} 筆`};await exportOriginalExcel()}finally{state.cart=beforeCart;state.customer=beforeCustomer;renderProducts();renderCart()}}
 $('#newCampaign').onclick=resetCampaignEditor;$('#saveCampaign').onclick=()=>confirmToast('確定儲存這個訂購活動？',saveCampaign);$('#copyCampaignLink').onclick=async()=>{await navigator.clipboard.writeText($('#campaignPublicLink').textContent);showToast('買家訂購網址已複製。')};$('#reloadBuyerOrders').onclick=async()=>{await loadCampaigns();await loadBuyerOrders()};$('#buyerStatusFilter').onchange=renderBuyerOrders;$('#buyerOrderSearch').oninput=renderBuyerOrders;$('#exportBuyerCsv').onclick=exportBuyerCsv;$('#exportVendorExcel').onclick=exportVendorBuyerExcel;$('#copyAggregate').onclick=async()=>{let text=aggregateOrders().map(x=>`${x.name}｜${x.variant}：${x.qty} 盒`).join('\n');if(!text)return showToast('尚無可複製的已確認訂單。',{type:'warn'});await navigator.clipboard.writeText(text);showToast('商品彙整已複製。')};
 const goV300=go;go=async function(id){if(id==='buyerOrders'&&!hasPermission('record_view'))return permissionDenied();goV300(id);if(id==='buyerOrders'){await Promise.all([loadCampaigns(),loadBuyerOrders()]);renderBuyerOrders()}};
 $$('[data-go="buyerOrders"]').forEach(b=>b.onclick=()=>go('buyerOrders'));
@@ -3274,4 +3359,16 @@ function showDashboardSyncing(){if(!cloudSession||cloudReady)return;['#dashActiv
 function scheduleDashboardHydration(attempt=0){clearTimeout(dashboardHydrateTimer);dashboardHydrateTimer=setTimeout(async()=>{if(!cloudReady)return;if(!hasPermission('record_view')){if(attempt<12)scheduleDashboardHydration(attempt+1);return}if(dashboardHydrateRunning||Date.now()-dashboardHydratedAt<2500)return;dashboardHydrateRunning=true;try{await refreshDashboard({silent:true});dashboardHydratedAt=Date.now()}finally{dashboardHydrateRunning=false}},attempt?150:0)}
 const setSyncStatusV363=setSyncStatus;setSyncStatus=function(text,status=''){setSyncStatusV363(text,status);if(text==='已同步'&&cloudReady)scheduleDashboardHydration()};
 showDashboardSyncing();if(cloudReady)scheduleDashboardHydration();
-</script></body></html>
+</script><script>
+/* v3.6.5：雲端設定更新後，同步刷新自訂訂單狀態。 */
+APP_VERSION='3.6.5';document.title='口罩訂購助手 v3.6.5';if(versionLabel)versionLabel.textContent='v3.6.5';$('#menuAbout').textContent='ⓘ　關於口罩訂購助手 v3.6.5';$('#aboutModal h2').textContent='口罩訂購助手 v3.6.5';
+const applyCloudStateV365=applyCloudState;
+applyCloudState=function(data){
+ let before=JSON.stringify(buyerStatusNames);applyCloudStateV365(data);
+ let filter=$('#buyerStatusFilter').value,bulk=$('#bulkBuyerStatus').value;
+ cloudApplying=true;try{applySystemOptions()}finally{cloudApplying=false}
+ for(let [id,value] of [['#buyerStatusFilter',filter],['#bulkBuyerStatus',bulk]])if([...$(id).options].some(o=>o.value===value))$(id).value=value;
+ if(before!==JSON.stringify(buyerStatusNames))renderBuyerOrders();
+};
+</script>
+</body></html>
