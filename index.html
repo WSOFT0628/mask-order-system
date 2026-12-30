@@ -3361,7 +3361,7 @@ const setSyncStatusV363=setSyncStatus;setSyncStatus=function(text,status=''){set
 showDashboardSyncing();if(cloudReady)scheduleDashboardHydration();
 </script><script>
 /* v3.6.5：雲端設定更新後，同步刷新自訂訂單狀態。 */
-APP_VERSION='3.6.8';document.title='口罩訂購助手 v3.6.8';if(versionLabel)versionLabel.textContent='v3.6.8';$('#menuAbout').textContent='ⓘ　關於口罩訂購助手 v3.6.8';$('#aboutModal h2').textContent='口罩訂購助手 v3.6.8';
+APP_VERSION='3.6.9';document.title='口罩訂購助手 v3.6.9';if(versionLabel)versionLabel.textContent='v3.6.9';$('#menuAbout').textContent='ⓘ　關於口罩訂購助手 v3.6.9';$('#aboutModal h2').textContent='口罩訂購助手 v3.6.9';
 const applyCloudStateV365=applyCloudState;
 applyCloudState=function(data){
  let before=JSON.stringify(buyerStatusNames);applyCloudStateV365(data);
@@ -3395,5 +3395,64 @@ renderOrders=function(){renderOrdersV368();if(!hasPermission('record_delete'))$$
 const applyPermissionUIV368=applyPermissionUI;
 applyPermissionUI=function(){applyPermissionUIV368();renderOrders()};
 renderOrders();
+</script>
+<script>
+/* v3.6.9：匯入價目表改以「區塊＋款式名稱」比對商品，格子上移或下移時不會把舊商品對成別款。 */
+const priceColumnPairs=[['B','D'],['F','H'],['J','L'],['N','P']],priceRowRange=[5,34],knownQuantityCells=new Set(quantityCells);
+const priceLabelKey=x=>String(x||'').normalize('NFKC').replace(/[\s●]/g,'').replace(/^[-－]+/,'').toLowerCase();
+const priceLabelText=x=>String(x||'').replace(/●/g,'').replace(/\s+/g,' ').trim().replace(/^[-－]\s*/,'');
+async function readPriceSheet(buffer){
+ let zip=await JSZip.loadAsync(buffer),sheet=zip.file('xl/worksheets/sheet1.xml');if(!sheet)throw new Error('找不到第一張工作表');
+ let xml=t=>new DOMParser().parseFromString(t,'application/xml'),shared=[];
+ if(zip.file('xl/sharedStrings.xml'))shared=[...xml(await zip.file('xl/sharedStrings.xml').async('string')).getElementsByTagName('si')].map(si=>[...si.getElementsByTagName('t')].filter(t=>t.parentNode.nodeName!=='rPh').map(t=>t.textContent).join(''));
+ let doc=xml(await sheet.async('string')),cells=new Map([...doc.getElementsByTagName('c')].map(c=>[c.getAttribute('r'),c])),merged=new Map;
+ let num=c=>[...c].reduce((n,x)=>n*26+x.charCodeAt(0)-64,0);
+ [...doc.getElementsByTagName('mergeCell')].forEach(m=>{let r=(m.getAttribute('ref')||'').match(/^([A-Z]+)(\d+):([A-Z]+)(\d+)$/);if(!r)return;for(let row=+r[2];row<=+r[4];row++)for(let col=num(r[1]);col<=num(r[3]);col++)merged.set(col+','+row,r[1]+r[2])});
+ let read=ref=>{let c=cells.get(ref);if(!c)return'';if(c.getAttribute('t')==='inlineStr')return[...c.getElementsByTagName('t')].map(x=>x.textContent).join('');let v=c.getElementsByTagName('v')[0]?.textContent||'';return c.getAttribute('t')==='s'?(shared[Number(v)]||''):v};
+ // 名稱可能放在合併儲存格，需讀取合併範圍左上角。
+ let labelOf=ref=>{let left=previousCell(ref),m=left.match(/^([A-Z]+)(\d+)$/);return String(read(left)||read(merged.get(num(m[1])+','+m[2])||left)).trim()};
+ let isPrice=ref=>{let v=String(read(ref)).trim(),n=Number(v);return v!==''&&n>0&&(!knownQuantityCells.has(ref)||n>=50)};
+ let slots=[];
+ for(let pair of priceColumnPairs)for(let col of pair)for(let row=priceRowRange[0];row<=priceRowRange[1];row++){
+  let cell=col+row,value=String(read(cell)).trim(),label=labelOf(cell);
+  if(!label||isPrice(cell)||!(value==='0'||/缺|售罄/.test(value)||knownQuantityCells.has(cell)))continue;
+  let priceCell='';for(let r=row-1;r>=priceRowRange[0]&&!priceCell;r--)priceCell=[col,pair[1]].map(c=>c+r).find(isPrice)||'';
+  if(priceCell)slots.push({cell,label,key:priceLabelKey(label),priceCell,header:labelOf(priceCell),price:Number(read(priceCell)),missing:/缺|售罄/.test(value)});
+ }
+ return{read,slots};
+}
+parsePriceListFile=async function(file){
+ let buffer=await file.arrayBuffer(),next=await readPriceSheet(buffer),old=null;
+ try{old=await readPriceSheet(Uint8Array.from(atob(getActiveTemplateBase64()),c=>c.charCodeAt(0)).buffer)}catch(e){console.warn('無法讀取目前價目表，改以商品名稱比對',e)}
+ if(!next.slots.length)throw new Error('找不到商品欄位');
+ let oldAt=new Map((old?.slots||[]).map(x=>[x.cell,x])),changes=[],taken=new Set,match=new Map,live=products.filter(p=>p.cell);
+ let info=p=>{let o=oldAt.get(p.cell);return{key:o?.key||priceLabelKey(p.variant),variant:priceLabelKey(p.variant),header:priceLabelKey(o?.header),priceCell:p.priceCell||o?.priceCell||''}};
+ let pair=(p,slot)=>{match.set(p.id,slot);taken.add(slot.cell)},rest=()=>live.filter(p=>!match.has(p.id)),free=()=>next.slots.filter(x=>!taken.has(x.cell));
+ let sameLabel=(i,x)=>x.key===i.key||x.key===i.variant;
+ rest().forEach(p=>{let i=info(p),c=free().filter(x=>x.priceCell===i.priceCell&&sameLabel(i,x)),x=c.find(x=>x.cell===p.cell)||c[0];if(x)pair(p,x)});
+ rest().forEach(p=>{let i=info(p),x=i.header&&free().find(x=>priceLabelKey(x.header)===i.header&&sameLabel(i,x));if(x)pair(p,x)});
+ // 同一格且名稱互相包含（例如「紫」改為「冰晶紫」）才視為改名，其餘視為新商品。
+ let renamed=new Set;rest().forEach(p=>{let i=info(p),x=free().find(x=>x.cell===p.cell&&x.priceCell===i.priceCell&&(x.key.includes(i.key)||i.key.includes(x.key)));if(x){pair(p,x);renamed.add(p.id)}});
+ let catalog=[],priceNotes=new Map;
+ products.forEach(src=>{
+  let p={...src};if(!p.cell){catalog.push(p);return}
+  let x=match.get(p.id);if(!x){changes.push(`刪除：${p.name}／${p.variant}`);return}
+  let before=oldAt.get(p.cell);
+  if(before&&before.priceCell===x.priceCell&&x.header&&before.header&&priceLabelKey(before.header)!==priceLabelKey(x.header)){let name=priceLabelText(x.header);if(name!==p.name){changes.push(`改名：${p.name} → ${name}`);p.name=name}}
+  if(renamed.has(p.id)){let v=priceLabelText(x.label);changes.push(`改名：${p.name}／${p.variant} → ${v}`);p.variant=v}
+  if(x.price!==Number(p.price)){let k=`${p.name}：${money(p.price)} → ${money(x.price)}`;priceNotes.set(k,(priceNotes.get(k)||0)+1);p.price=x.price}
+  p.cell=x.cell;p.priceCell=x.priceCell;catalog.push(p);
+ });
+ free().forEach((x,n)=>{
+  let usedIds=new Set(catalog.map(p=>p.id)),known=defaultProducts.find(d=>!usedIds.has(d.id)&&!live.some(p=>p.id===d.id)&&d.priceCell===x.priceCell&&(x.key.includes(priceLabelKey(d.variant))||d.cell===x.cell&&d.priceCell==='P33')),mates=catalog.filter(p=>p.priceCell===x.priceCell),mate=mates[mates.length-1];
+  let p=known?{...known}:{id:`item-${Date.now()}-${n}`,cat:mate?.cat||'新版價目表',name:mate?.name||priceLabelText(x.header)||'新增商品',variant:priceLabelText(x.label),outOfStock:false,displayColor:''};
+  Object.assign(p,{price:x.price,cell:x.cell,priceCell:x.priceCell});catalog.splice(mate?catalog.indexOf(mate)+1:catalog.length,0,p);changes.push(`新增：${p.name}／${p.variant}（${money(p.price)}）`);
+ });
+ priceNotes.forEach((n,k)=>changes.push(`調價：${k}（${n} 項）`));
+ let was=new Map(products.map(p=>[p.id,!!p.outOfStock])),missing=new Set(next.slots.filter(x=>x.missing).map(x=>x.cell));
+ catalog=await detectOutOfStockFromExcel(file,catalog);
+ catalog.forEach(p=>{if(missing.has(p.cell))p.outOfStock=true;if(p.outOfStock&&!was.get(p.id))changes.push(`缺貨：${p.name}／${p.variant}`);if(!p.outOfStock&&was.get(p.id))changes.push(`恢復供貨：${p.name}／${p.variant}`)});
+ return{b64:arrayBufferToBase64(buffer),catalog,changes,filename:file.name,published:String(next.read('P38')||'').replace(/．/g,'.'),expiry:excelDateText(next.read('P41')),offer:String(next.read('P42')||'')};
+};
 </script>
 </body></html>
